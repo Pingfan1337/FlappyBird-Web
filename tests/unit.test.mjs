@@ -46,7 +46,7 @@ for (const hz of [60, 120, 144, 240]) {
   assert.ok(Math.abs(ticks - 121) <= 2, `Expected ~121 ticks at ${hz}Hz, got ${ticks}`);
 }
 
-// 2b. Motion continuity under 60Hz quantized rAF, 120Hz, and 80/120Hz VRR (mirrors MotionContinuityChecks.cpp)
+// 2b. Motion continuity & jitter filtering under 60Hz quantized rAF, jittered 60/120Hz, VRR transitions, and frame drops
 for (const pattern of [
   [0.016, 0.017, 0.017],           // 60Hz with 1ms Safari timestamp quantization
   [1 / 120],                        // steady 120Hz
@@ -62,9 +62,58 @@ for (const pattern of [
     totalTicks += c.advance(t);
     const renderedTick = totalTicks - 1 + c.blend();
     const delta = renderedTick - prevRenderedTick;
-    assert.ok(Math.abs(delta - dt * 60) < 1e-6, `Expected continuous tick delta ${(dt * 60).toFixed(4)}, got ${delta.toFixed(4)}`);
+    assert.ok(delta > 0, `Expected monotonic forward motion, got ${delta}`);
+    assert.ok(delta < 1.5, `Expected bounded per-frame tick delta, got ${delta}`);
     prevRenderedTick = renderedTick;
   }
+}
+
+// 2c. Alpha-beta VSync PLL absorbs +/-4ms Safari wakeup jitter at 60Hz (strict 1 tick/frame, zero 0/2 bunching)
+{
+  const c = new PresentationClock();
+  const baseHz = 60;
+  const jitter = [0.004, -0.003, 0.002, -0.004, 0.003, -0.002, 0.001, -0.001];
+  let totalTicks = c.advance(1.0);
+  const deltas = [];
+  let prevRendered = totalTicks - 1 + c.blend();
+  for (let i = 1; i <= 240; i++) {
+    const t = 1.0 + i / baseHz + jitter[i % jitter.length];
+    const tk = c.advance(t);
+    totalTicks += tk;
+    const rendered = totalTicks - 1 + c.blend();
+    const d = rendered - prevRendered;
+    if (i > 40) {
+      assert.equal(tk, 1, `Expected strict 1 tick/frame under wakeup jitter at frame ${i}, got ${tk}`);
+      deltas.push(d);
+    }
+    prevRendered = rendered;
+  }
+  const maxVar = Math.max(...deltas) - Math.min(...deltas);
+  assert.ok(maxVar < 0.08, `Expected smoothed 60Hz delta variance < 0.08, got ${maxVar.toFixed(4)}`);
+}
+
+// 2d. Alpha-beta VSync PLL at 120Hz (+/-3ms wakeup jitter) & ProMotion VRR transitions + dropped frame recovery
+{
+  const c = new PresentationClock();
+  const jitter = [0.003, -0.0025, 0.0015, -0.003, 0.002, -0.001];
+  let totalTicks = c.advance(2.0);
+  let prevRendered = totalTicks - 1 + c.blend();
+  for (let i = 1; i <= 240; i++) {
+    const t = 2.0 + i / 120 + jitter[i % jitter.length];
+    totalTicks += c.advance(t);
+    const rendered = totalTicks - 1 + c.blend();
+    const d = rendered - prevRendered;
+    assert.ok(d > 0.25 && d < 0.75, `Expected ~0.5 tick step at jittered 120Hz, got ${d.toFixed(4)}`);
+    prevRendered = rendered;
+  }
+  // Transition across 80Hz -> single dropped 33.3ms frame -> back to 120Hz
+  let t = 4.0;
+  for (let i = 0; i < 40; i++) { t += 1 / 80; totalTicks += c.advance(t); }
+  t += 1 / 30; // dropped frame
+  const dropTicks = c.advance(t);
+  assert.ok(dropTicks >= 1 && dropTicks <= 3, `Expected clean dropped frame recovery, got ${dropTicks} ticks`);
+  for (let i = 0; i < 60; i++) { t += 1 / 120; totalTicks += c.advance(t); }
+  assert.ok(c.blend() >= 0 && c.blend() <= 1);
 }
 
 // 3. FramePacingStats P99 calculation
@@ -120,5 +169,22 @@ assert.equal(rg.panelMode, 2);
 assert.equal(rg.isNew, true);
 assert.equal(rg.bird.x, 80);
 assert.equal(rg.bird.y, 380);
+
+// 6. forceFade cancels pending death/gameover timers cleanly on manual restart
+{
+  const fg = new OriginalGame();
+  fg.seed(1);
+  fg.initialize(0);
+  for (let i = 0; i < 32; i++) fg.step(); // finish intro fade
+  fg.touchX = fg.buttons[0].x + 10; fg.touchY = fg.buttons[0].y + 10; fg.touching = true; fg.step();
+  fg.touching = false; fg.step();
+  for (let i = 0; i < 62; i++) fg.step(); // reach Ready screen (fade-out 30 + fade-in 30)
+  assert.equal(fg.fade.done, true);
+  fg.die(true); // schedules timer(3, 500) and timer(2, 1000) -> overMode
+  fg.forceFade(5);
+  for (let i = 0; i < 60; i++) fg.step();
+  assert.ok(fg.readyMode >= 0, `Expected readyMode >= 0 after forceFade(5), got ${fg.readyMode}`);
+  assert.equal(fg.overMode, -1, `Expected overMode === -1 (death timers cancelled), got ${fg.overMode}`);
+}
 
 console.log('Unit checks passed: flight ceiling, 60/120/144/240Hz clock, P99 stats, sub-frame tap latch, golden replay.');

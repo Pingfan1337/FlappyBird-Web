@@ -1,7 +1,8 @@
 // Application shell: asset bootstrap, fixed-step 60 Hz simulation + display-rate
-// interpolated rendering, responsive layout, audio, persistence, and HUD/modals.
+// interpolated rendering, single-layer in-canvas HUD, audio, persistence, and modals.
 import { OriginalGame } from './game.js';
 import { PresentationClock, ViewLayout, FramePacingStats, QuadBuffer, composeFrame } from './presentation.js';
+import { buildCompositeAtlas, CanvasHud } from './hud.js';
 import { GameRenderer } from './renderer.js';
 import { GameAudio } from './audio.js';
 import { InputController } from './input.js';
@@ -32,15 +33,10 @@ function loadImage(src) {
 
 async function boot() {
   const canvas = document.getElementById('game');
-  const fpsEl = document.getElementById('fps-badge');
-  const btnPause = document.getElementById('btn-pause');
-  const btnMute = document.getElementById('btn-mute');
-  const btnFps = document.getElementById('btn-fps');
   const pauseOverlay = document.getElementById('pause-overlay');
   const btnResume = document.getElementById('btn-resume');
   const btnRestart = document.getElementById('btn-restart');
   const btnMenu = document.getElementById('btn-menu');
-  const hintBar = document.getElementById('hint-bar');
   const modal = document.getElementById('modal');
   const modalTitle = document.getElementById('modal-title');
   const modalBody = document.getElementById('modal-body');
@@ -51,14 +47,14 @@ async function boot() {
   let showFps = storeGet(STORAGE_FPS, '1') === '1';
   let gamesPlayed = Number(storeGet(STORAGE_GAMES, '0')) || 0;
   let paused = false;
-  let hintDismissed = false;
 
   const audio = new GameAudio(muted);
   audio.preload();
 
   const atlasImg = await loadImage('assets/atlas.png');
+  const compositeAtlas = buildCompositeAtlas(atlasImg);
   const force2d = new URLSearchParams(location.search).get('renderer') === '2d';
-  const renderer = new GameRenderer(canvas, atlasImg, force2d);
+  const renderer = new GameRenderer(canvas, compositeAtlas, force2d);
 
   const game = new OriginalGame();
   game.seed((Date.now() % 32000) || 1);
@@ -67,6 +63,7 @@ async function boot() {
   const clock = new PresentationClock();
   const pacing = new FramePacingStats();
   const quads = new QuadBuffer(256);
+  const hud = new CanvasHud();
   let layout = new ViewLayout();
   let statsStart = 0;
 
@@ -79,8 +76,11 @@ async function boot() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const cs = getComputedStyle(safeProbe);
     const safeTop = parseFloat(cs.paddingTop) || 0;
+    const safeRight = parseFloat(cs.paddingRight) || 0;
     const safeBottom = parseFloat(cs.paddingBottom) || 0;
+    const safeLeft = parseFloat(cs.paddingLeft) || 0;
     layout = ViewLayout.make(rect.width, rect.height, safeTop, safeBottom);
+    hud.setViewport(rect.width, rect.height, safeTop, safeRight, safeBottom, safeLeft);
     game.bird.flapCeiling = layout.flightCeiling();
     renderer.resize(rect.width * dpr, rect.height * dpr);
     input?.setCanvasOrigin(rect.left, rect.top);
@@ -94,12 +94,9 @@ async function boot() {
   window.visualViewport?.addEventListener('resize', updateLayout, { passive: true });
 
   function syncHud() {
-    btnMute.dataset.muted = muted ? '1' : '0';
-    btnMute.setAttribute('aria-label', muted ? '取消静音 (M)' : '静音 (M)');
-    btnMute.title = muted ? '取消静音 (M)' : '静音 (M)';
-    fpsEl.hidden = !showFps;
-    btnFps.dataset.active = showFps ? '1' : '0';
-    btnPause.hidden = !game.playing && !paused;
+    hud.muted = muted;
+    hud.showFps = showFps;
+    hud.showPause = game.playing && !paused;
     pauseOverlay.hidden = !paused;
   }
 
@@ -196,22 +193,13 @@ async function boot() {
     toggleFps,
     isModalOpen: () => !modal.hidden,
     closeModal,
-    onFirstInteract: () => {
-      if (!hintDismissed && !game.menu) {
-        hintDismissed = true;
-        hintBar.classList.add('fade-out');
-      }
-    },
+    hud,
   });
   { const r = canvas.getBoundingClientRect(); input.setCanvasOrigin(r.left, r.top); }
 
-  btnPause.addEventListener('click', e => { e.stopPropagation(); btnPause.blur(); togglePause(); });
-  btnMute.addEventListener('click', e => { e.stopPropagation(); btnMute.blur(); audio.activate(); toggleMute(); });
-  btnFps.addEventListener('click', e => { e.stopPropagation(); btnFps.blur(); toggleFps(); });
-  fpsEl.addEventListener('click', e => { e.stopPropagation(); toggleFps(); });
   btnResume.addEventListener('click', () => { btnResume.blur(); togglePause(false); });
-  btnRestart.addEventListener('click', () => { btnRestart.blur(); paused = false; game.beginFade(5); syncHud(); });
-  btnMenu.addEventListener('click', () => { btnMenu.blur(); paused = false; game.beginFade(6); syncHud(); });
+  btnRestart.addEventListener('click', () => { btnRestart.blur(); paused = false; game.forceFade(5); syncHud(); });
+  btnMenu.addEventListener('click', () => { btnMenu.blur(); paused = false; game.forceFade(6); syncHud(); });
   modalClose.addEventListener('click', closeModal);
   modal.addEventListener('click', e => { if (e.target === modal) closeModal(); });
 
@@ -227,30 +215,22 @@ async function boot() {
 
   syncHud();
 
-  let lastFpsText = '';
-
   function frame(nowMs) {
     requestAnimationFrame(frame);
     const nowSec = nowMs * 0.001;
     input.pollGamepad();
 
     if (!paused) {
-      const wasPlaying = game.playing;
       const ticks = clock.advance(nowSec);
       for (let i = 0; i < ticks; i++) {
         game.step();
         handleGameEvents();
       }
-      if (game.playing !== wasPlaying) {
-        syncHud();
-        if (!hintDismissed && game.playing) {
-          hintDismissed = true;
-          hintBar.classList.add('fade-out');
-        }
-      }
     }
 
+    hud.showPause = game.playing && !paused;
     composeFrame(game, paused ? 0 : clock.blend(), layout, quads, true);
+    hud.appendQuads(layout, quads);
     renderer.render(quads, layout);
 
     if (showFps) {
@@ -259,11 +239,7 @@ async function boot() {
       const interval = nowSec - statsStart;
       if (interval >= 1.0) {
         const stats = pacing.take();
-        const text = `${Math.round(stats.frames / interval)} FPS | P99 ${stats.p99Milliseconds.toFixed(1)} ms`;
-        if (text !== lastFpsText) {
-          lastFpsText = text;
-          fpsEl.textContent = text;
-        }
+        hud.setMetrics(Math.round(stats.frames / interval), Math.round(stats.p99Milliseconds * 10));
         statsStart = nowSec;
       }
     }
@@ -280,6 +256,4 @@ if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
 
 boot().catch(err => {
   console.error(err);
-  const el = document.getElementById('fps-badge');
-  if (el) { el.hidden = false; el.textContent = 'Load Error'; }
 });

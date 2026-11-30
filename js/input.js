@@ -1,6 +1,8 @@
 // Unified low-latency input controller for touch, mouse, trackpad, keyboard, and gamepad.
 //
-// - Pointer Events unify touch, pen, mouse, and trackpad tap/click without 300ms delay.
+// - Non-passive `touchstart`/`touchmove`/`touchend` on <canvas> immediately suppresses
+//   iOS Safari / WKWebView zoom, loupe, bounce, and synthetic compatibility mouse/click IPC.
+// - Checks in-canvas HUD hit-targets (`pause` / `mute` / `fps`) before flapping.
 // - Two-finger double-tap matches the iOS shell's FPS toggle gesture.
 // - Sub-16ms taps/keypresses are latched across 1 simulation tick so fast clicks never miss UI buttons.
 // - Keyboard repeat is ignored so holding Space/Up cannot auto-flap.
@@ -13,16 +15,15 @@ export class InputController {
     this.canvas = canvas;
     this.game = game;
     this.getLayout = getLayout;
-    this.actions = actions; // { unlockAudio, isPaused, togglePause, toggleMute, toggleFps, isModalOpen, closeModal, onFirstInteract }
+    this.actions = actions; // { unlockAudio, isPaused, togglePause, toggleMute, toggleFps, isModalOpen, closeModal, hud, syncHud }
     this.rectLeft = 0;
     this.rectTop = 0;
     this._lx = 0;
     this._ly = 0;
 
-    this.activePointerId = null;
-    this.touchCount = 0;
-    this.p0Id = -1; this.p0X = 0; this.p0Y = 0;
-    this.p1Id = -1; this.p1X = 0; this.p1Y = 0;
+    this.activeTouchId = null;
+    this.mouseDown = false;
+    this.lastTouchTime = -1e9;
     this.twoFingerDownAt = 0;
     this.twoFingerLastTapAt = 0;
     this.twoFingerPending = false;
@@ -49,11 +50,29 @@ export class InputController {
     return g.fade.done && ((g.menu && g.buttons[0].shown) || (g.panelMode === 2 && g.buttons[0].shown));
   }
 
-  _updateHoverCursor(lx, ly) {
-    let overButton = false;
-    const buttons = this.game.buttons;
-    for (let i = 0; i < 8; i++) {
-      if (buttons[i].shown && buttons[i].contains(lx, ly)) { overButton = true; break; }
+  _triggerHudAction(hit) {
+    if (hit === 'pause') {
+      this.actions.togglePause();
+      return true;
+    }
+    if (hit === 'mute') {
+      this.actions.toggleMute();
+      return true;
+    }
+    if (hit === 'fps') {
+      this.actions.toggleFps();
+      return true;
+    }
+    return false;
+  }
+
+  _updateHoverCursor(cssX, cssY, lx, ly) {
+    let overButton = this.actions.hud?.hitTest(cssX, cssY, 2) !== null;
+    if (!overButton) {
+      const buttons = this.game.buttons;
+      for (let i = 0; i < 8; i++) {
+        if (buttons[i].shown && buttons[i].contains(lx, ly)) { overButton = true; break; }
+      }
     }
     this.canvas.style.cursor = overButton ? 'pointer' : 'default';
   }
@@ -62,10 +81,9 @@ export class InputController {
     const c = this.canvas;
     const g = this.game;
 
-    // WebKit/iOS Safari reliably grants Web Audio user-activation on touchstart/touchend/mousedown/click,
-    // whereas pointerdown alone may not unlock AudioContext on all iOS versions.
-    // Remove these extra capture listeners once unlocked so zero overhead remains per tap.
-    const unlockEvents = ['touchstart', 'touchend', 'mousedown', 'click'];
+    // WebKit/iOS Safari reliably grants Web Audio user-activation on touchstart/touchend/mousedown/keydown.
+    // Remove these extra window capture listeners once unlocked so zero overhead remains per tap.
+    const unlockEvents = ['touchstart', 'touchend', 'mousedown', 'keydown'];
     const unlock = () => {
       if (this.actions.unlockAudio()) {
         for (const ev of unlockEvents) window.removeEventListener(ev, unlock, true);
@@ -77,83 +95,141 @@ export class InputController {
 
     c.addEventListener('contextmenu', e => e.preventDefault());
 
-    // CSS touch-action: none handles gesture suppression on the compositor thread,
-    // allowing passive: true pointer listeners without blocking WebKit's touch-to-rAF pipeline.
-    c.addEventListener('pointerdown', e => {
+    // Direct non-passive touch events prevent WebKit gesture recognizers and
+    // eliminate synthetic compatibility mouse/click DOM hit-testing after taps.
+    c.addEventListener('touchstart', e => {
+      if (!this.actions.isModalOpen()) e.preventDefault();
+      this.lastTouchTime = performance.now();
       this.actions.unlockAudio();
-      this.actions.onFirstInteract();
 
-      if (e.pointerType === 'touch') {
-        this.touchCount++;
-        if (this.touchCount === 1) { this.p0Id = e.pointerId; this.p0X = e.clientX; this.p0Y = e.clientY; }
-        else if (this.touchCount === 2) {
-          this.p1Id = e.pointerId; this.p1X = e.clientX; this.p1Y = e.clientY;
-          this.twoFingerPending = true;
-          this.twoFingerDownAt = performance.now();
-        } else {
-          this.twoFingerPending = false;
-        }
+      if (this.actions.isModalOpen()) return;
+
+      const totalTouches = e.touches.length;
+      if (totalTouches === 2) {
+        this.twoFingerPending = true;
+        this.twoFingerDownAt = this.lastTouchTime;
+      } else if (totalTouches > 2) {
+        this.twoFingerPending = false;
       }
 
-      if (e.pointerType === 'mouse' && e.button !== 0) return;
-      if (this.actions.isModalOpen()) return;
+      const t = e.changedTouches[0];
+      if (!t) return;
+
+      const cssX = t.clientX - this.rectLeft;
+      const cssY = t.clientY - this.rectTop;
+      const hudHit = this.actions.hud?.hitTest(cssX, cssY, 6) ?? null;
+      if (hudHit && totalTouches === 1) {
+        this._triggerHudAction(hudHit);
+        return;
+      }
+
       if (this.actions.isPaused()) {
         this.actions.togglePause(false);
         return;
       }
 
-      if (this.activePointerId !== null && this.touchCount > 1) return;
+      if (this.activeTouchId !== null && totalTouches > 1) return;
 
-      this._updateCoords(e.clientX, e.clientY);
-      this.activePointerId = e.pointerId;
+      this._updateCoords(t.clientX, t.clientY);
+      this.activeTouchId = t.identifier;
       g.touchX = this._lx;
       g.touchY = this._ly;
       g.touching = true;
       g.touchLatch = true;
       g.touchBegin();
-    }, { passive: true });
+    }, { passive: false });
 
-    c.addEventListener('pointermove', e => {
-      if (this.twoFingerPending) {
-        if (e.pointerId === this.p0Id && Math.hypot(e.clientX - this.p0X, e.clientY - this.p0Y) > 24) this.twoFingerPending = false;
-        else if (e.pointerId === this.p1Id && Math.hypot(e.clientX - this.p1X, e.clientY - this.p1Y) > 24) this.twoFingerPending = false;
+    c.addEventListener('touchmove', e => {
+      if (!this.actions.isModalOpen()) e.preventDefault();
+      this.lastTouchTime = performance.now();
+      if (this.activeTouchId === null) return;
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        const t = e.changedTouches[i];
+        if (t.identifier === this.activeTouchId) {
+          this._updateCoords(t.clientX, t.clientY);
+          g.touchX = this._lx;
+          g.touchY = this._ly;
+          break;
+        }
       }
-      if (e.pointerId === this.activePointerId) {
-        this._updateCoords(e.clientX, e.clientY);
-        g.touchX = this._lx;
-        g.touchY = this._ly;
-      } else if (e.pointerType === 'mouse') {
-        this._updateCoords(e.clientX, e.clientY);
-        this._updateHoverCursor(this._lx, this._ly);
-      }
-    }, { passive: true });
+    }, { passive: false });
 
-    const endPointer = e => {
-      if (e.pointerType === 'touch') {
-        if (this.touchCount > 0) this.touchCount--;
-        if (e.pointerId === this.p0Id) this.p0Id = -1;
-        if (e.pointerId === this.p1Id) this.p1Id = -1;
-        if (this.twoFingerPending && this.touchCount === 0) {
-          this.twoFingerPending = false;
-          const now = performance.now();
-          if (now - this.twoFingerDownAt < 380) {
-            if (now - this.twoFingerLastTapAt < 450) {
-              this.twoFingerLastTapAt = 0;
-              this.actions.toggleFps();
-            } else {
-              this.twoFingerLastTapAt = now;
-            }
+    const endTouch = e => {
+      if (!this.actions.isModalOpen()) e.preventDefault();
+      const now = performance.now();
+      this.lastTouchTime = now;
+
+      if (this.twoFingerPending && e.touches.length === 0) {
+        this.twoFingerPending = false;
+        if (now - this.twoFingerDownAt < 380) {
+          if (now - this.twoFingerLastTapAt < 450) {
+            this.twoFingerLastTapAt = 0;
+            this.actions.toggleFps();
+          } else {
+            this.twoFingerLastTapAt = now;
           }
         }
       }
-      if (e.pointerId === this.activePointerId) {
-        g.touching = false;
-        this.activePointerId = null;
+
+      if (this.activeTouchId === null) return;
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        if (e.changedTouches[i].identifier === this.activeTouchId) {
+          g.touching = false;
+          this.activeTouchId = null;
+          break;
+        }
       }
     };
 
-    window.addEventListener('pointerup', endPointer, { passive: true });
-    window.addEventListener('pointercancel', endPointer, { passive: true });
+    c.addEventListener('touchend', endTouch, { passive: false });
+    c.addEventListener('touchcancel', endTouch, { passive: true });
+
+    // Desktop mouse / trackpad input
+    c.addEventListener('mousedown', e => {
+      if (e.button !== 0) return;
+      if (performance.now() - this.lastTouchTime < 500) return;
+      this.actions.unlockAudio();
+
+      if (this.actions.isModalOpen()) return;
+
+      const cssX = e.clientX - this.rectLeft;
+      const cssY = e.clientY - this.rectTop;
+      const hudHit = this.actions.hud?.hitTest(cssX, cssY, 2) ?? null;
+      if (hudHit) {
+        this._triggerHudAction(hudHit);
+        return;
+      }
+
+      if (this.actions.isPaused()) {
+        this.actions.togglePause(false);
+        return;
+      }
+
+      this._updateCoords(e.clientX, e.clientY);
+      this.mouseDown = true;
+      g.touchX = this._lx;
+      g.touchY = this._ly;
+      g.touching = true;
+      g.touchLatch = true;
+      g.touchBegin();
+    });
+
+    c.addEventListener('mousemove', e => {
+      if (performance.now() - this.lastTouchTime < 500) return;
+      this._updateCoords(e.clientX, e.clientY);
+      if (this.mouseDown) {
+        g.touchX = this._lx;
+        g.touchY = this._ly;
+      } else {
+        this._updateHoverCursor(e.clientX - this.rectLeft, e.clientY - this.rectTop, this._lx, this._ly);
+      }
+    }, { passive: true });
+
+    window.addEventListener('mouseup', () => {
+      if (!this.mouseDown) return;
+      this.mouseDown = false;
+      g.touching = false;
+    }, { passive: true });
 
     window.addEventListener('keydown', e => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -180,7 +256,7 @@ export class InputController {
         if (!g.menu && g.fade.done && !this.actions.isPaused()) {
           e.preventDefault();
           this.actions.unlockAudio();
-          g.beginFade(5);
+          g.forceFade(5);
         }
         return;
       }
@@ -190,7 +266,6 @@ export class InputController {
       if (e.repeat) return;
 
       this.actions.unlockAudio();
-      this.actions.onFirstInteract();
 
       if (this.actions.isPaused()) {
         this.actions.togglePause(false);
@@ -215,9 +290,9 @@ export class InputController {
     });
 
     window.addEventListener('blur', () => {
-      this.touchCount = 0;
-      this.p0Id = this.p1Id = -1;
-      this.activePointerId = null;
+      this.activeTouchId = null;
+      this.mouseDown = false;
+      this.twoFingerPending = false;
       this.activeKey = null;
       g.touching = false;
       g.virtualHeld = false;
@@ -226,8 +301,14 @@ export class InputController {
 
     window.addEventListener('gamepadconnected', () => { this.hasGamepad = true; });
     window.addEventListener('gamepaddisconnected', () => {
-      const pads = navigator.getGamepads?.() || [];
-      this.hasGamepad = Array.from(pads).some(Boolean);
+      const pads = navigator.getGamepads?.();
+      let connected = false;
+      if (pads) {
+        for (let i = 0; i < pads.length; i++) {
+          if (pads[i]) { connected = true; break; }
+        }
+      }
+      this.hasGamepad = connected;
     });
   }
 
@@ -247,7 +328,6 @@ export class InputController {
       this.prevGamepadDown = down;
       if (down) {
         this.actions.unlockAudio();
-        this.actions.onFirstInteract();
         if (this.actions.isModalOpen()) { this.actions.closeModal(); return; }
         if (this.actions.isPaused()) { this.actions.togglePause(false); return; }
         if (this._canUseVirtualPlayButton()) {

@@ -25,18 +25,82 @@ function insertionSort(arr, n) {
   }
 }
 
-// Direct 1:1 port of src/Core/Presentation.hpp::PresentationClock.
-// Fixed 60 Hz simulation with exact fractional blend in [0, 1] — continuous across
-// 60Hz, 80Hz, 90Hz, 120Hz, 144Hz, 240Hz and variable ProMotion without phase jumps.
+// Fixed 60 Hz simulation with continuous alpha-beta VSync phase-locked loop
+// and mid-phase offset — filters 1ms Safari quantization & main-thread rAF wakeup
+// jitter while adapting smoothly across 60Hz, 80Hz, 120Hz ProMotion, 144Hz, 240Hz.
 export class PresentationClock {
   static step = 1 / 60;
-  constructor() { this.last = 0; this.remainder = 0; this.primed = false; }
-  reset() { this.last = 0; this.remainder = 0; this.primed = false; }
+  static initialPhase = (1 / 60) * 0.125;
+  constructor() {
+    this.lastRaw = 0;
+    this.vTime = 0;
+    this.period = 1 / 60;
+    this.periodPrimed = false;
+    this.remainder = PresentationClock.initialPhase;
+    this.primed = false;
+  }
+  reset() {
+    this.lastRaw = 0;
+    this.vTime = 0;
+    this.period = 1 / 60;
+    this.periodPrimed = false;
+    this.remainder = PresentationClock.initialPhase;
+    this.primed = false;
+  }
   advance(timestampSec) {
-    if (!this.primed) { this.primed = true; this.last = timestampSec; return 1; }
-    const dt = timestampSec - this.last;
-    this.remainder += dt < 0 ? 0 : dt > 0.1 ? 0.1 : dt;
-    this.last = timestampSec;
+    if (!this.primed) {
+      this.primed = true;
+      this.lastRaw = timestampSec;
+      this.vTime = timestampSec;
+      this.remainder = PresentationClock.initialPhase;
+      return 1;
+    }
+    const rawDt = timestampSec - this.lastRaw;
+    if (rawDt <= 0) return 0;
+    this.lastRaw = timestampSec;
+
+    let dt;
+    if (rawDt > 0.25) {
+      this.vTime = timestampSec;
+      this.periodPrimed = false;
+      dt = 0.1;
+    } else if (!this.periodPrimed) {
+      if (rawDt >= 0.003 && rawDt <= 0.035) {
+        this.period = rawDt;
+        this.periodPrimed = true;
+      }
+      this.vTime = timestampSec;
+      dt = rawDt > 0.1 ? 0.1 : rawDt;
+    } else {
+      const pred = this.vTime + this.period;
+      const err = timestampSec - pred;
+      const absErr = err < 0 ? -err : err;
+      const u = absErr >= 0.008 ? 1 : absErr / 0.008;
+      const u2 = u * u;
+      const u4 = u2 * u2;
+      const alpha = 0.06 + 0.94 * u4;
+
+      let nextVTime = pred + err * alpha;
+      if (rawDt >= 0.0035 && rawDt <= 0.025) {
+        // Low-pass the period estimate with constant small gain unless phase error itself is large,
+        // so wake-up jitter doesn't feed back as derivative wobble into this.period.
+        const periodGain = 0.04 + 0.30 * u4;
+        const nextPeriod = this.period + (rawDt - this.period) * periodGain;
+        this.period = nextPeriod < 0.0035 ? 0.0035 : nextPeriod > 0.025 ? 0.025 : nextPeriod;
+      }
+
+      const minV = timestampSec - 0.008;
+      const maxV = timestampSec + 0.004;
+      if (nextVTime < minV) nextVTime = minV;
+      if (nextVTime > maxV) nextVTime = maxV;
+      if (nextVTime < this.vTime) nextVTime = this.vTime;
+
+      dt = nextVTime - this.vTime;
+      if (dt > 0.1) dt = 0.1;
+      this.vTime = nextVTime;
+    }
+
+    this.remainder += dt;
     const ticks = Math.trunc((this.remainder + 1e-9) / PresentationClock.step);
     const rem = this.remainder - ticks * PresentationClock.step;
     this.remainder = rem > 0 ? rem : 0;
@@ -70,6 +134,7 @@ export class FramePacingStats {
   constructor() {
     this.intervals = new Float64Array(256);
     this.sorted = new Float64Array(256);
+    this.snap = { frames: 0, p99Milliseconds: 0 };
     this.reset();
   }
   reset() { this.size = 0; this.cursor = 0; this.frames = 0; this.last = 0; }
@@ -86,10 +151,12 @@ export class FramePacingStats {
   take() {
     const n = this.size, frames = this.frames;
     this.frames = 0;
-    if (!n) return { frames, p99Milliseconds: 0 };
+    this.snap.frames = frames;
+    if (!n) { this.snap.p99Milliseconds = 0; return this.snap; }
     for (let i = 0; i < n; i++) this.sorted[i] = this.intervals[i];
     insertionSort(this.sorted, n);
-    return { frames, p99Milliseconds: this.sorted[Math.trunc((n - 1) * 99 / 100)] };
+    this.snap.p99Milliseconds = this.sorted[Math.trunc((n - 1) * 99 / 100)];
+    return this.snap;
   }
 }
 
@@ -160,11 +227,17 @@ export function composeFrame(game, blend, layout, out, wideMode = true) {
   const landPx = RECT[landId * 4], landPy = RECT[landId * 4 + 1];
 
   // Solid sky & sand overscan (-8..+8 avoids black edges during screen shake).
-  out.pushSolid(bgPx + 1, bgPy + 1, -8, -8, layout.width + 16, layout.height + 16, 1);
-  const floorY = layout.offsetY + 400;
-  out.pushSolid(landPx + 40, landPy + 40, -8, floorY, layout.width + 16, layout.height - floorY + 8, 1);
-
+  // In runtime wideMode=true, draw only the upper sky strip above `bg` and emit sand once
+  // below `land` (+30) so TBDR fragment overdraw drops from ~3.6x to ~1.05x.
   const wide = wideMode && layout.width > 288.5;
+  if (wideMode) {
+    const topSkyH = layout.offsetY + 10;
+    if (topSkyH > 0) out.pushSolid(bgPx + 1, bgPy + 1, -8, -8, layout.width + 16, topSkyH, 1);
+  } else {
+    out.pushSolid(bgPx + 1, bgPy + 1, -8, -8, layout.width + 16, layout.height + 16, 1);
+    const floorY = layout.offsetY + 400;
+    out.pushSolid(landPx + 40, landPy + 40, -8, floorY, layout.width + 16, layout.height - floorY + 8, 1);
+  }
   const clipL = layout.offsetX;
   const clipR = layout.offsetX + 288;
 
@@ -218,7 +291,13 @@ export function composeFrame(game, blend, layout, out, wideMode = true) {
 
     if (spr === landId) {
       const groundY = y + layout.offsetY;
-      out.pushSolid(landPx + 40, landPy + 40, -8, groundY, layout.width + 16, layout.height - groundY + 8, alpha);
+      if (wideMode) {
+        const sandY = groundY + 30;
+        const sandH = layout.height - sandY + 8;
+        if (sandH > 0) out.pushSolid(landPx + 40, landPy + 40, -8, sandY, layout.width + 16, sandH, alpha);
+      } else {
+        out.pushSolid(landPx + 40, landPy + 40, -8, groundY, layout.width + 16, layout.height - groundY + 8, alpha);
+      }
       sh = 32; vh = 32 / 1024;
       if (wide) {
         // Land pattern has an exact 24px period and 336px total width (14 * 24px).

@@ -180,6 +180,7 @@ export class OriginalGame {
     this.resetMenu(); this.colour = 0; this.fade.start(1, 0, 30, 5); this.fade.tick();
   }
   beginFade(event) { if (this.fade.done) { this.fadeEvent = event; this.fade.start(0, 1, 30, 5); this.fade.tick(); } }
+  forceFade(event) { if (this.fade.done) { this.timerTicks.fill(0); this.beginFade(event); } }
   handle(id) {
     if (id === 6) { this.resetMenu(); this.colour = 0; this.fade.start(1, 0, 30, 5); this.fade.tick(); }
     if (id === 5) {

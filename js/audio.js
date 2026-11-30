@@ -1,9 +1,9 @@
 // Pure 100% Web Audio API backend mirroring src/App/AudioBackend.hpp:
 // - All 5 SFX are pre-fetched and decoded into memory once
-// - 3 interrupting AudioBufferSourceNode channels (zero AVPlayer/HTMLAudio calls in gameplay)
+// - Primary path uses AudioWorklet (`flappy-sfx`) for lock-free integer IPC playback on the audio thread
+// - Fallback path uses 3 interrupting AudioBufferSourceNode channels with explicit disconnect cleanup
 // - On iOS WKWebView (e.g. WeChat) where navigator.audioSession may not override the ringer
-//   switch, a single looping silent WAV <audio> opens the hardware Playback session once on
-//   first user gesture and is paused whenever muted or backgrounded (zero gameplay stalls).
+//   switch, a single 30s looping silent WAV <audio> opens Playback once on user gesture.
 
 const EVENT_FILES = {
   9:  'assets/sfx_point.wav',
@@ -17,9 +17,14 @@ const UA = typeof navigator !== 'undefined' ? (navigator.userAgent || '') : '';
 const IS_IOS = /iP(hone|ad|od)|Macintosh/i.test(UA) && typeof navigator !== 'undefined' && navigator.maxTouchPoints > 1;
 const IS_WECHAT = /MicroMessenger/i.test(UA);
 
+function onSourceEnded() {
+  try { this.disconnect(); } catch {}
+}
+
 function createSilentLoopUrl() {
-  // 0.5s of 8kHz 8-bit unsigned mono silence (0x80 = exact zero amplitude).
-  const samples = 4000;
+  // 30s of 8kHz 8-bit unsigned mono silence (0x80 = exact zero amplitude).
+  // Long period eliminates frequent AVPlayer end-of-track seek IPC during gameplay.
+  const samples = 240000;
   const buf = new ArrayBuffer(44 + samples);
   const v = new DataView(buf);
   const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
@@ -46,6 +51,10 @@ export class GameAudio {
     this.sessionType = '';
     this.silentEl = null;
     this.silentActive = false;
+    this.workletNode = null;
+    this.workletReady = false;
+    this.workletLoading = false;
+    this.workletBuffersSent = false;
 
     if (IS_WECHAT && typeof document !== 'undefined') {
       document.addEventListener('WeixinJSBridgeReady', () => {
@@ -101,7 +110,43 @@ export class GameAudio {
     this.pointGain = this.ctx.createGain();
     this.pointGain.gain.value = 0.2;
     this.pointGain.connect(this.master);
+    this._initWorklet(this.ctx);
     return this.ctx;
+  }
+
+  _initWorklet(ctx) {
+    if (this.workletLoading || !ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') return;
+    this.workletLoading = true;
+    ctx.audioWorklet.addModule(new URL('./audio-worklet.js', import.meta.url))
+      .then(() => {
+        if (this.ctx !== ctx) return;
+        const node = new AudioWorkletNode(ctx, 'flappy-sfx', {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+        });
+        node.connect(this.master);
+        this.workletNode = node;
+        this._uploadBuffersToWorklet();
+      })
+      .catch(() => {});
+  }
+
+  _uploadBuffersToWorklet() {
+    if (!this.workletNode || this.workletBuffersSent || this.buffers.size < 5) return;
+    const payload = [null, null, null, null, null];
+    const transfers = [];
+    for (let i = 0; i < 5; i++) {
+      const ab = this.buffers.get(9 + i);
+      if (!ab) return;
+      const l = ab.getChannelData(0).slice();
+      const r = (ab.numberOfChannels > 1 ? ab.getChannelData(1) : ab.getChannelData(0)).slice();
+      payload[i] = { l, r, len: ab.length };
+      transfers.push(l.buffer, r.buffer);
+    }
+    this.workletNode.port.postMessage({ type: 'buffers', buffers: payload }, transfers);
+    this.workletBuffersSent = true;
+    this.workletReady = true;
   }
 
   _startIosSessionKeepalive() {
@@ -152,6 +197,7 @@ export class GameAudio {
       );
     }
     if (jobs.length) await Promise.all(jobs);
+    this._uploadBuffersToWorklet();
   }
 
   activate() {
@@ -216,13 +262,20 @@ export class GameAudio {
       return;
     }
 
+    if (this.workletReady && this.workletNode) {
+      this.workletNode.port.postMessage(event);
+      return;
+    }
+
     const channel = (event === 9 || event === 12) ? 0 : event === 10 ? 1 : 2;
     const prev = this.activeSources[channel];
     if (prev) {
       try { prev.stop(); } catch {}
+      try { prev.disconnect(); } catch {}
     }
     const src = ctx.createBufferSource();
     src.buffer = buf;
+    src.onended = onSourceEnded;
     src.connect(event === 9 ? this.pointGain : this.master);
     this.activeSources[channel] = src;
     try { src.start(0); } catch {}

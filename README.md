@@ -3,7 +3,7 @@
 
 # Flappy Bird · Web
 
-**将 [FlappyBird-arm64-Metal-iOS27](https://github.com/Pingfan1337/FlappyBird-arm64-Metal-iOS27) 完整移植到现代网页浏览器：1:1 原版 1.2 玩法逻辑、单 Draw Call WebGL2 实例化渲染、Web Audio 三通道低延迟音效、多端全自适应与全输入方式支持。**
+**将 [FlappyBird-arm64-Metal-iOS27](https://github.com/Pingfan1337/FlappyBird-arm64-Metal-iOS27) 完整移植到现代网页浏览器：1:1 原版 1.2 玩法逻辑、零 DOM 覆盖单层不透明 WebGL2 渲染、`AudioWorklet` 音频引擎、连续 α-β VSync PLL、多端全自适应与全输入方式支持。**
 
 [![Test and Deploy to GitHub Pages](https://github.com/Pingfan1337/FlappyBird-Web/actions/workflows/deploy.yml/badge.svg)](https://github.com/Pingfan1337/FlappyBird-Web/actions/workflows/deploy.yml)
 ![Renderer](https://img.shields.io/badge/Renderer-WebGL2%20%2B%20Canvas2D-60a5fa)
@@ -25,11 +25,11 @@
 - [全端操控指南](#全端操控指南)
 - [核心技术实现](#核心技术实现)
   - [1. 1:1 原版模拟与数值一致性](#1-11-原版模拟与数值一致性)
-  - [2. 固定 60Hz 物理与高刷线性插值](#2-固定-60hz-物理与高刷线性插值)
-  - [3. 单 Draw Call WebGL2 实例化渲染](#3-单-draw-call-webgl2-实例化渲染)
+  - [2. 固定 60Hz 物理与 α-β VSync 锁相插值](#2-固定-60hz-物理与-α-β-vsync-锁相插值)
+  - [3. 零 DOM 单层不透明 WebGL 渲染](#3-零-dom-单层不透明-webgl-渲染)
   - [4. 多端全屏自适应布局](#4-多端全屏自适应布局)
-  - [5. 全输入防抖与亚帧锁存](#5-全输入防抖与亚帧锁存)
-  - [6. Web Audio 三通道中断音频引擎](#6-web-audio-三通道中断音频引擎)
+  - [5. 非阻塞触控隔离与亚帧锁存](#5-非阻塞触控隔离与亚帧锁存)
+  - [6. AudioWorklet 音频引擎](#6-audioworklet-音频引擎)
   - [7. 离线 PWA 与本地持久化](#7-离线-pwa-与本地持久化)
 - [目录结构与模块说明](#目录结构与模块说明)
 - [本地运行与测试](#本地运行与测试)
@@ -54,8 +54,8 @@
 |---|---|
 | **原版规则还原** | 完整移植 1.2 菜单、准备起飞、点击振翅、管道循环、得分、闪白震屏、结算面板、铜/银/金/白金奖牌与 `NEW` 标志 |
 | **零依赖轻量体积** | 纯原生 ES Modules，无打包器、无框架运行时，全部 JS 代码约 58 KB，资源总计约 588 KB |
-| **高效率渲染** | WebGL2 单次 `drawArraysInstanced` 渲染整帧（每图元 40 字节，热路径零 GC 分配），不支持 WebGL2 时自动回退 Canvas 2D |
-| **高刷帧率独立** | 物理严格锁定 60Hz，渲染跟随显示器原生刷新率（60Hz / 120Hz ProMotion / 144Hz / 240Hz）进行连续线性插值 |
+| **高效率渲染** | 不透明 `alpha: false` WebGL2 8 槽位 VBO 轮换单 Draw Call 渲染 + Canvas 内置视网膜 HUD（游戏中零 DOM 覆盖），不支持时自动回退 Canvas 2D |
+| **高刷帧率独立** | 物理严格锁定 60Hz，通过连续 α-β VSync 锁相环过滤 1ms 时间戳量化与唤醒抖动，渲染平滑跟随显示器原生刷新率（60Hz / 120Hz ProMotion / 144Hz / 240Hz） |
 | **多端全屏自适应** | 竖屏上下延展天空与地面并适配刘海/灵动岛安全区；横屏/桌面端横向无缝平铺天空、城市与地面，居中裁剪管道区 |
 | **全输入友好** | 统一支持**键盘**、**触摸屏**、**鼠标**、**触控板**与**游戏手柄**，覆盖悬停反馈、亚 16ms 快点锁存、防长按连跳与防触控板误滑返回 |
 | **低延迟原版音效** | 无损转换原版 5 个 `.caf`/`.aif` 为标准 44.1kHz PCM `.wav` 并裁剪尾部静音，Web Audio 三通道中断调度播放 |
@@ -118,14 +118,15 @@ JavaScript 默认所有数字均为 IEEE 754 `float64`，而原版 Flappy Bird 1
 - 完整保留原版 Marsaglia MWC 伪随机数生成器（`randomW` / `randomZ`）、50 槽位 30ms 步进计时器队列、与屏幕可见区联动的 `flapCeiling` 顶部飞行限制（可完全飞出视野但限制无限上升，自然回落可再次振翅）以及稳定 `entity` 编号（避免管道队列旋转时插值错配）。
 - `tests/trace.test.mjs` 会直接调用 `clang++` 编译原仓库头文件，验证 977 帧内每一帧状态、绘制列表与插值输出 100% 一致。
 
-### 2. 固定 60Hz 物理与高刷线性插值
+### 2. 固定 60Hz 物理与 α-β VSync 锁相插值
 
 ```text
 显示器刷新 (60Hz / 120Hz / 144Hz / 240Hz)
    │
    ▼ requestAnimationFrame(nowMs)
 PresentationClock.advance(nowSec)
-   ├─ 累积 dt（上限钳制 0.1s 防止切后台雪崩）
+   ├─ 连续 α-β VSync PLL 过滤 Safari 1ms 时间戳量化与线程唤醒抖动
+   ├─ 初始 1/8 步长相位偏置（远离 0/1 边界消除 0/2 tick 聚集）
    ├─ 每满 1/60s 步进一次 game.step()（记录上一帧 previousDraws）
    └─ 计算余数比例 blend = remainder / (1/60) ∈ [0, 1]
           │
@@ -134,17 +135,17 @@ PresentationClock.advance(nowSec)
      pos = prev + (curr - prev) * blend
 ```
 
-- 与原版 `Presentation.hpp` 一致，渲染层始终处于“上一逻辑帧到当前逻辑帧”之间，因此即使遇到浏览器 `rAF` 偶尔出现 `0 tick / 2 tick` 边界抖动，视觉运动依然保持平滑线性连续。
+- 与原版 `Presentation.hpp` 一致，渲染层始终处于“上一逻辑帧到当前逻辑帧”之间；结合连续 α-β VSync 锁相环与 1/8 tick 初始相位偏置，浏览器 `rAF` 常见的 `1ms` 时间戳量化和 ±3~5ms 唤醒抖动被平滑吸收，同时遇到 120Hz↔80Hz ProMotion 切换或偶发掉帧也能即时收敛。
 - 地面循环（`landX` 从 `-23` 跳回 `0`）在插值时会识别周期跳变并补偿 `-24`，避免地面倒退闪烁。
 
-### 3. 四缓冲轮换非实例化 WebGL 渲染
+### 3. 零 DOM 单层不透明 WebGL 渲染
 
-为在 iOS Safari / 微信 WKWebView / 桌面浏览器全平台获得最低延迟与稳定 P99，`js/renderer.js` 严格对齐原 iOS Metal（`main.mm`）的 `frameBuffers` 架构：
+为在 iOS Safari / 微信 WKWebView / 桌面浏览器全平台获得与原生 Metal（`main.mm`）一致的稳定 P99 表现：
 
-- **4 槽位预分配 VBO 轮换（Ring Buffer）**：启动时一次性创建 4 个 `STREAM_DRAW` 顶点缓冲与 1 个静态 `Uint16Array` 索引缓冲，每帧轮换写入（单个 VBO 间隔 4 帧才复用），消除 ANGLE→Metal 的 CPU/GPU 同步等待。
-- **非实例化经典 `gl.drawElements` 单 Draw Call**：避开 WebKit 实例化绘制兼容问题与大 Uniform 数组寄存器溢出，整帧仅 1 次绘制调用。
-- **原生对齐 Metal 表面格式**：使用 `alpha: true` + `premultipliedAlpha: true` + `UNPACK_PREMULTIPLY_ALPHA_WEBGL = true` 与 `gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)`，1:1 映射 Apple Metal `BGRA8Unorm` `IOSurface`，无额外格式转换 blit；画布 DPR 上限为 `2`（相对 `288×512` 像素素材仍保持 >3 倍超采样）。
-- **紧急降级**：仅在 WebGL 上下文完全不可用时回退至 `Canvas 2D`。
+- **不透明表面直通硬件合成**：`alpha: false` 对应 Metal `layer.opaque = YES`，结合游戏过程中零 DOM 悬浮层（仅 `<canvas>` 可见），满足 CoreAnimation 硬件叠加层直接扫描（Direct Hardware Overlay）条件。
+- **Canvas 内置视网膜 HUD（`js/hud.js`）**：启动时将 2× HUD 按钮图标、性能角标背景及预烘焙等宽字形表绘制进原始 1024×1024 图集的透明空闲区，所有顶部按钮与 `FPS | P99` 读数均作为普通三角形图元随游戏场景**一次绘制提交**，彻底消除每秒一次的 DOM 文本重排与 `text-shadow` CoreGraphics CPU 光栅化。
+- **8 槽位全缓冲 VBO 轮换（Ring Buffer）**：启动时一次性创建 8 个 `STREAM_DRAW` 顶点缓冲与 1 个静态 `Uint16Array` 索引缓冲，每帧轮换并整块上传，彻底消除 ANGLE→Metal 的局部同步与 CPU/GPU 等待。
+- **不重叠分带绘制**：天空顶带、城市背景、草地与沙地按互斥纵带拆分提交，移动端 GPU 像素填充与混合带宽从 ~3.6× 降至 ~1.05×；不支持 WebGL 时回退至 `Canvas 2D`。
 
 ### 4. 多端全屏自适应布局
 
@@ -157,22 +158,23 @@ PresentationClock.advance(nowSec)
   - 草地 `land` 利用其原生精确的 `24px` 周期特性，截取内部 `288px`（`12 × 24px`）子矩形连续平铺，在 `LINEAR` 过滤下实现零透明缝隙的无缝滚动。
   - 管道严格裁剪至中央 `[offsetX, offsetX + 288]` 核心舞台，两侧叠加柔和半透明暗角遮罩，既保证管道不会在屏幕外侧凭空出现/消失，又允许鼠标或手指在全屏任意区域点击操控。
 
-### 5. 全输入防抖与亚帧锁存
+### 5. 非阻塞触控隔离与亚帧锁存
 
-- 使用统一的 **Pointer Events** 处理触屏、手写笔、鼠标和触控板，避免 `touchstart` + `mousedown` 导致的双倍触发与移动端 300ms 点击延迟。
-- 所有 HTML HUD 按钮（暂停、静音、帧率）在点击后立即执行 `.blur()`，防止焦点残留在按钮上导致后续按 `Space` 振翅时误触发按钮。
-- 针对高频轻点引入 `touchLatch` / `virtualLatch` 单帧锁存机制，确保 `pointerdown` 与 `pointerup` 即使在同一帧间隔内完成，也能稳定触发一次按钮按下与释放事件。
+- 在移动端直接于 `<canvas>` 注册非被动（`{ passive: false }`）`touchstart` / `touchmove` / `touchend` 监听并立即调用 `e.preventDefault()`，从源头阻断 iOS Safari / 微信 WebView 的缩放、放大镜、回弹手势识别与点击后的兼容鼠标事件/DOM 命中测试 IPC。
+- 触摸与鼠标点击均优先命中检测 Canvas 内置 HUD（暂停、静音、帧率按钮与角标），未命中再执行振翅或像素按钮交互；桌面端鼠标悬停在 HUD 或游戏按钮上时自动显示手型指针（`pointer`）。
+- 针对高频轻点引入 `touchLatch` / `virtualLatch` 单帧锁存机制，确保 `mousedown`/`touchstart` 与抬起即使在同一帧间隔内完成，也能稳定触发一次按钮按下与释放事件。
 
-### 6. Web Audio 三通道中断音频引擎
+### 6. AudioWorklet 音频引擎
 
-原 iOS 仓库使用 `AVAudioEngine` + 3 个 `AVAudioPlayerNode` 并开启 `AVAudioPlayerNodeBufferInterrupts`。Web 端 `js/audio.js` 完整复刻这一调度策略：
+原 iOS 仓库使用 `AVAudioEngine` + 3 个 `AVAudioPlayerNode` 并开启 `AVAudioPlayerNodeBufferInterrupts`。Web 端 `js/audio.js` 与 `js/audio-worklet.js` 在此基础上实现主线程零锁播放：
 
-- 启动时并行拉取 5 个 `.wav` 文件并在用户首次交互（`pointerdown` / `keydown`）时即时解锁 `AudioContext({ latencyHint: 'interactive' })`。
+- 启动时并行拉取 5 个 `.wav` 文件，在用户首次交互时解锁 `AudioContext({ latencyHint: 'interactive' })` 并加载独立音频渲染线程的 `AudioWorklet`（`flappy-sfx`），将解码后的立体声浮点采样一次性传送给工作线程。
+- **主线程零分配、零图锁**：每次振翅/得分仅向 `workletNode.port.postMessage(eventId)` 发送一个整数，彻底避免主线程反复创建/连接 `AudioBufferSourceNode` 触发 WebKit 音频图互斥锁争用（不支持 `AudioWorklet` 的环境则自动回退到带 `disconnect()` 清理的三通道中断 `AudioBufferSourceNode`）。
 - **3 个独立中断声道**：
   - 通道 0：`sfx_point.wav`（事件 9，增益 `0.2`）与 `sfx_hit.wav`（事件 12，增益 `1.0`）
   - 通道 1：`sfx_swooshing.wav`（事件 10，增益 `1.0`）
   - 通道 2：`sfx_die.wav`（事件 11，增益 `1.0`）与 `sfx_wing.wav`（事件 13，增益 `1.0`）
-- 同一通道新音效开始前自动停止前一个 `AudioBufferSourceNode`，避免快速振翅或撞击时声音混叠刺耳。
+- **微信 / iOS 物理静音键保活**：对需通过 `<audio>` 开启硬件 Playback 会话的 WKWebView 环境，静音循环 WAV 延长至 `30s`（大幅减少 `AVPlayer` 回绕定位 IPC）。
 
 ### 7. 离线 PWA 与本地持久化
 
@@ -205,11 +207,13 @@ FlappyBird-Web/
 ├── js/
 │   ├── atlas.js                # 由 tools/gen-atlas.mjs 生成的精灵索引与矩形表
 │   ├── game.js                 # OriginalBird、OriginalGame、Tween、Button、DrawList
-│   ├── presentation.js         # PresentationClock、ViewLayout、FramePacingStats、composeFrame
-│   ├── renderer.js             # WebGL2 实例化单 Draw Call 渲染器 + Canvas 2D 回退
-│   ├── audio.js                # Web Audio API 预解码与三通道中断播放器
-│   ├── input.js                # 触摸 / 鼠标 / 触控板 / 键盘 / 手柄统一输入控制器
-│   └── main.js                 # 主循环、Safe-Area 监听、本地存储、HUD 与弹窗逻辑
+│   ├── presentation.js         # PresentationClock (α-β VSync PLL)、ViewLayout、FramePacingStats、composeFrame
+│   ├── hud.js                  # Canvas 内置 2× HUD 图集烘焙与零分配角标/按钮状态
+│   ├── renderer.js             # 不透明 WebGL2 8-VBO 轮换单 Draw Call 渲染器 + Canvas 2D 回退
+│   ├── audio.js                # Web Audio 预解码、AudioWorklet 调度与 iOS 会话保活
+│   ├── audio-worklet.js        # 运行在独立音频渲染线程的 3 通道中断 PCM 混音器
+│   ├── input.js                # 非被动触控 / 鼠标 / 触控板 / 键盘 / 手柄统一输入控制器
+│   └── main.js                 # 主循环、Safe-Area 监听、本地存储与弹窗逻辑
 ├── tests/
 │   ├── unit.test.mjs           # 飞行上限、60/120/144/240Hz 时钟、P99 统计、亚帧锁存与黄金回放测试
 │   └── trace.test.mjs          # 编译原 iOS C++ 头文件并逐帧比对 977 帧状态与渲染输出

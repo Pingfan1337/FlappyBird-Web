@@ -1,13 +1,13 @@
 // Single, zero-stall GPU renderer mirroring src/App/main.mm:
-// - 4 rotating pre-allocated VBOs (each untouched for 4 frames -> zero ANGLE/Metal stalls)
+// - Opaque surface (alpha: false -> metalLayer.opaque = YES) for CoreAnimation Direct Overlay scanout
+// - 8 rotating pre-allocated VBOs with full-buffer gl.bufferSubData (zero partial-sync shadow copies, zero allocations)
 // - Non-instanced classic gl.drawElements with static Uint16Array IBO (avoids WebKit Bug 222731)
-// - Native alpha:true + premultipliedAlpha:true matching Metal BGRA8Unorm IOSurface 1:1
 // - Minimal Canvas 2D fallback only when WebGL is unavailable
 
 const MAX_QUADS = 128;
 const FLOATS_PER_VERT = 5; // x, y, u, v, alpha
 const VERTS_PER_QUAD = 4;
-const RING_SIZE = 4;
+const RING_SIZE = 8;
 
 const VERT_SRC = `
 attribute vec2 aPos;
@@ -49,11 +49,10 @@ export class GameRenderer {
     let gl = null;
     let isWebGL2 = false;
     const attrs = {
-      alpha: true,
+      alpha: false,
       antialias: false,
       depth: false,
       stencil: false,
-      premultipliedAlpha: true,
       preserveDrawingBuffer: false,
       powerPreference: 'high-performance',
     };
@@ -159,7 +158,7 @@ export class GameRenderer {
   }
 
   _initCanvas2D() {
-    this.ctx2d = this.canvas.getContext('2d', { alpha: true });
+    this.ctx2d = this.canvas.getContext('2d', { alpha: false });
     this.mode = 'canvas2d';
   }
 
@@ -222,14 +221,13 @@ export class GameRenderer {
       if (s.isWebGL2) {
         gl.bindVertexArray(s.vaos[slot]);
         gl.bindBuffer(gl.ARRAY_BUFFER, s.vbos[slot]);
-        gl.bufferSubData(gl.ARRAY_BUFFER, 0, v, 0, o);
       } else {
         gl.bindBuffer(gl.ARRAY_BUFFER, s.vbos[slot]);
         gl.vertexAttribPointer(s.aPos, 2, gl.FLOAT, false, s.stride, 0);
         gl.vertexAttribPointer(s.aUv, 2, gl.FLOAT, false, s.stride, 8);
         gl.vertexAttribPointer(s.aAlpha, 1, gl.FLOAT, false, s.stride, 16);
-        gl.bufferSubData(gl.ARRAY_BUFFER, 0, v.subarray(0, o));
       }
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, v);
       gl.drawElements(gl.TRIANGLES, n * 6, gl.UNSIGNED_SHORT, 0);
       return;
     }
